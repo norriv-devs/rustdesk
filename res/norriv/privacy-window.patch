@@ -1,0 +1,237 @@
+diff --git a/WindowInjection/bitmap_loader.cpp b/WindowInjection/bitmap_loader.cpp
+--- a/WindowInjection/bitmap_loader.cpp
++++ b/WindowInjection/bitmap_loader.cpp
+@@ -272,6 +272,21 @@
+         return EBitmapLoader::kErrQueryFrameInterface;
+     }
+ 
++    long sourceRect[4] = { 0, 0, 0, 0 };
++    if (!rect)
++    {
++        UINT width = 0, height = 0;
++        hr = pFrame->GetSize(&width, &height);
++        if (FAILED(hr) || width == 0 || height == 0 || width > LONG_MAX || height > LONG_MAX)
++        {
++            SetLastMsg(_T("Invalid source image dimensions, 0x%lx\n"), hr);
++            return EBitmapLoader::kErrGetPixelSize;
++        }
++        sourceRect[2] = static_cast<long>(width);
++        sourceRect[3] = static_cast<long>(height);
++        rect = sourceRect;
++    }
++
+     // Step 3: Scale the original IWICBitmapSource to the client rect size
+     // and convert the pixel format
+     IWICBitmapSource* pToRenderBitmapSource = NULL;
+diff --git a/WindowInjection/WindowInjection.vcxproj b/WindowInjection/WindowInjection.vcxproj
+--- a/WindowInjection/WindowInjection.vcxproj
++++ b/WindowInjection/WindowInjection.vcxproj
+@@ -236,6 +236,9 @@
+       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">Create</PrecompiledHeader>
+     </ClCompile>
+   </ItemGroup>
++  <ItemGroup>
++    <ResourceCompile Include="norriv-maintenance.rc" />
++  </ItemGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+   <ImportGroup Label="ExtensionTargets">
+   </ImportGroup>
+diff --git a/WindowInjection/dllmain.cpp b/WindowInjection/dllmain.cpp
+--- a/WindowInjection/dllmain.cpp
++++ b/WindowInjection/dllmain.cpp
+@@ -12,6 +12,11 @@
+ #include "./bitmap_loader.h"
+ 
+ #pragma comment(lib, "gdi32.lib")
++
++#ifdef WINDOWINJECTION_EXPORTS
++#include <magnification.h>
++#pragma comment(lib, "Magnification.lib")
++#endif
+ 
+ 
+ enum ZBID
+@@ -107,6 +112,8 @@
+ 
+ #ifdef WINDOWINJECTION_EXPORTS
+ BitmapLoader g_bitmapLoader(false);
++BitmapLoader g_portraitBitmapLoader(false);
++bool g_systemCursorHidden = false;
+ #else
+ BitmapLoader g_bitmapLoader(true);
+ #endif
+@@ -139,6 +146,10 @@
+ void DebugLogLastError(const TCHAR* caption);
+ DWORD FinishPrivacyThread(DWORD result);
+ 
++#ifdef WINDOWINJECTION_EXPORTS
++void SetPrivacyCursorHidden(bool hidden);
++#endif
++
+ LRESULT CALLBACK TrashParentWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+ {
+ 	switch (message)
+@@ -172,6 +183,9 @@
+ 	case WM_WINDOWPOSCHANGING:
+ 		return 0;
+ 	case WM_CLOSE:
++#ifdef WINDOWINJECTION_EXPORTS
++		SetPrivacyCursorHidden(false);
++#endif
+ 		HANDLE myself;
+ 		myself = OpenProcess(PROCESS_ALL_ACCESS, false, GetCurrentProcessId());
+ 		TerminateProcess(myself, 0);
+@@ -486,6 +500,59 @@
+ 	return false;
+ }
+ 
++#ifdef WINDOWINJECTION_EXPORTS
++void SetPrivacyCursorHidden(bool hidden)
++{
++	if (hidden == g_systemCursorHidden)
++	{
++		return;
++	}
++	if (hidden && !MagInitialize())
++	{
++		DebugLogLastError(_T("MagInitialize for privacy cursor"));
++		return;
++	}
++	if (!MagShowSystemCursor(hidden ? FALSE : TRUE))
++	{
++		DebugLogLastError(_T("MagShowSystemCursor for privacy cursor"));
++		if (hidden)
++		{
++			MagUninitialize();
++		}
++		return;
++	}
++	g_systemCursorHidden = hidden;
++	if (!hidden)
++	{
++		MagUninitialize();
++	}
++}
++
++bool LoadMaintenanceBitmap(HMODULE module, LPCTSTR resourceName, BitmapLoader& loader, bool initializeCom)
++{
++	const auto resource = FindResource(module, resourceName, RT_RCDATA);
++	const auto loadedResource = resource ? LoadResource(module, resource) : nullptr;
++	auto data = loadedResource ? static_cast<char*>(LockResource(loadedResource)) : nullptr;
++	const auto size = resource ? SizeofResource(module, resource) : 0;
++	if (!data || size == 0)
++	{
++		ShowErrorMsg(resourceName);
++		return false;
++	}
++	auto result = loader.Initialize(initializeCom);
++	if (result == EBitmapLoader::kOk)
++	{
++		result = loader.CreateDIBFromMemory(data, size, nullptr);
++	}
++	if (result != EBitmapLoader::kOk)
++	{
++		ShowBitmapLoaderErrorMsg(resourceName, result, loader.GetLastErrMsg());
++		return false;
++	}
++	return true;
++}
++#endif
++
+ void SetPrivacyWindowsVisible(bool visible)
+ {
+ 	g_privacy_windows_visible = visible;
+@@ -497,6 +564,9 @@
+ 	{
+ 		ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
+ 	}
++#ifdef WINDOWINJECTION_EXPORTS
++	SetPrivacyCursorHidden(visible && IsAnyPrivacyWindowVisible());
++#endif
+ }
+ 
+ bool ResizePrivacyWindow(HWND hwnd, const RECT& monitorRect)
+@@ -648,6 +718,9 @@
+ 	case WM_RUSTDESK_REFRESH_WINDOWS:
+ 		g_refresh_pending = false;
+ 		(void)RefreshPrivacyWindows(g_module, g_zbid);
++#ifdef WINDOWINJECTION_EXPORTS
++		SetPrivacyCursorHidden(IsAnyPrivacyWindowVisible());
++#endif
+ 		return true;
+ 	case WM_RUSTDESK_SHOW_WINDOWS:
+ 		SetPrivacyWindowsVisible(true);
+@@ -667,6 +740,9 @@
+ 
+ DWORD FinishPrivacyThread(DWORD result)
+ {
++#ifdef WINDOWINJECTION_EXPORTS
++	SetPrivacyCursorHidden(false);
++#endif
+ 	InterlockedExchange(&g_window_thread_id, 0);
+ 	return result;
+ }
+@@ -680,10 +756,13 @@
+ 	InterlockedExchange(&g_window_thread_id, GetCurrentThreadId());
+ 
+ #ifdef WINDOWINJECTION_EXPORTS
+-	auto initRes = g_bitmapLoader.Initialize(true);
++	if (!LoadMaintenanceBitmap(g_module, _T("NORRIV_MAINTENANCE_LANDSCAPE"), g_bitmapLoader, true) ||
++		!LoadMaintenanceBitmap(g_module, _T("NORRIV_MAINTENANCE_PORTRAIT"), g_portraitBitmapLoader, false))
++	{
++		return FinishPrivacyThread(0);
++	}
+ #else
+ 	auto initRes = g_bitmapLoader.Initialize(true);
+-#endif
+ 	if (EBitmapLoader::kOk != initRes)
+ 	{
+ 		ShowBitmapLoaderErrorMsg(_T("Initialize"), initRes, g_bitmapLoader.GetLastErrMsg());
+@@ -708,6 +787,7 @@
+ 		ShowBitmapLoaderErrorMsg(_T("CreateDIBFromFile"), DIBres, g_bitmapLoader.GetLastErrMsg());
+ 		return FinishPrivacyThread(0);
+ 	}
++#endif
+ 
+ #ifdef WINDOWINJECTION_EXPORTS
+ 	g_zbid = ZBID_ABOVELOCK_UX;
+@@ -797,20 +877,24 @@
+ 		return;
+ 	}
+ 
++	RECT rcClient;
++	if (FALSE == GetClientRect(hwnd, &rcClient))
++	{
++		return;
++	}
++
++	const auto client_w = static_cast<Gdiplus::REAL>(rcClient.right - rcClient.left);
++	const auto client_h = static_cast<Gdiplus::REAL>(rcClient.bottom - rcClient.top);
++#ifdef WINDOWINJECTION_EXPORTS
++	auto bitmap = (client_h > client_w ? g_portraitBitmapLoader : g_bitmapLoader).GetBitmap();
++#else
+ 	auto bitmap = g_bitmapLoader.GetBitmap();
++#endif
+ 	if (bitmap)
+ 	{
+-		RECT rcClient;
+-		if (FALSE == GetClientRect(hwnd, &rcClient))
+-		{
+-			return;
+-		}
+-
+ 		Gdiplus::Graphics graphics(hdc);
+ 		graphics.Clear(Gdiplus::Color::Black);
+ 
+-		const auto client_w = static_cast<Gdiplus::REAL>(rcClient.right - rcClient.left);
+-		const auto client_h = static_cast<Gdiplus::REAL>(rcClient.bottom - rcClient.top);
+ 		const auto bmp_w = static_cast<Gdiplus::REAL>(bitmap->GetWidth());
+ 		const auto bmp_h = static_cast<Gdiplus::REAL>(bitmap->GetHeight());
+ 		const auto scale_w = client_w / bmp_w;
+diff --git a/WindowInjection/norriv-maintenance.rc b/WindowInjection/norriv-maintenance.rc
+new file mode 100644
+--- /dev/null
++++ b/WindowInjection/norriv-maintenance.rc
+@@ -0,0 +1,2 @@
++NORRIV_MAINTENANCE_LANDSCAPE RCDATA "norriv-maintenance-landscape.png"
++NORRIV_MAINTENANCE_PORTRAIT RCDATA "norriv-maintenance-portrait.png"
